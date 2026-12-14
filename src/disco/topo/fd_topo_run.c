@@ -60,6 +60,8 @@ fd_topo_run_tile( fd_topo_t *          topo,
                   uint                 gid,
                   int                  allow_fd,
                   fd_topo_run_tile_t * tile_run ) {
+  if( FD_UNLIKELY( !tile_run->run ) ) FD_LOG_ERR(( "tile `%s` has no implementation", tile->name ));
+
   char thread_name[ 20 ];
   FD_TEST( fd_cstr_printf_check( thread_name, sizeof( thread_name ), NULL, "%s:%lu", tile->name, tile->kind_id ) );
   if( FD_UNLIKELY( prctl( PR_SET_NAME, thread_name, 0, 0, 0 ) ) ) FD_LOG_ERR(( "prctl(PR_SET_NAME) failed (%i-%s)", errno, fd_io_strerror( errno ) ));

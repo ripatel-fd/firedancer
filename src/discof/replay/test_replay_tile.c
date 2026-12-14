@@ -3193,7 +3193,7 @@ slot_dead_cnt( fd_replay_tile_t * ctx, ulong seq0 ) {
    bank dead, without telling rotor or votor (no SLOT_DEAD), and its
    {slot, 0} map entry handed to the new bank.  The optimistic bank
    only holds FEC sets below k: rotor never sends FEC set k on the old
-   parent (see test_up_never_sends_marker_fec_early in test_fd_repair).
+   parent.
 
    With drained set, the optimistic block has nothing in flight, so the
    abandon releases its sched refcnt at once: replay must hand that back
@@ -3896,7 +3896,7 @@ test_rotor_fec_rooted_past( fd_wksp_t * wksp ) {
 /* test_rotor_fec_merged_copies: rotor delivers a turbine copy (is_known
    0) and a repaired copy (is_known 1) of block B, then merges them into
    the turbine copy, which keeps is_known 0 and continues from its own
-   consumed count, carrying B (see dedup in fd_repair.c).  Whichever copy
+   consumed count, carrying B.  Whichever copy
    was ahead at the merge, the turbine copy's bank completes, takes
    {5, B}, and a child attaches to it.  In particular a turbine FEC that
    finds the repaired copy's incomplete bank under {5, B} is not

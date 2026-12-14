@@ -80,7 +80,7 @@
 
    - If shreds in the FEC set are missing such that it can't complete,
      the receiver can use the Repair protocol to request missing shreds
-     in FEC set (see fd_repair).
+     in the FEC set.
 
   -  The current Repair protocol does not support requesting coding
      shreds.  As a result, some FEC sets might be actually complete

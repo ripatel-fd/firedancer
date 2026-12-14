@@ -247,8 +247,7 @@ after_credit( fd_backt_tile_t *   ctx,
     }
 
     /* An UpdateParent is the first component of a FEC set past the
-       first that follows a FEC set ending its entry batch, as repair
-       detects it (fd_repair_shred_insert). */
+       first that follows a FEC set ending its entry batch. */
     fd_block_marker_t marker[1];
     if( FD_UNLIKELY( ctx->out_fec_set_idx && ctx->prev_data_complete &&
                      !fd_block_marker_de( marker, fd_shred_data_payload( shred ), fd_shred_payload_sz( shred ) ) &&
