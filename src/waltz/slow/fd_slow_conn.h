@@ -112,6 +112,7 @@ struct __attribute__((aligned(64))) fd_slow_hs {
   ulong                   largest_acked_pn[ 2 ];
   long                    last_ae_tx_ts[ 2 ];     /* negative if none */
   fd_slow_ack_t           ack_rx[ 2 ];
+  fd_slow_noack_t         noack_rx[ 2 ];
   fd_slow_inflight_list_t inflight[ 2 ];
   uint                    inflight_page_cnt[ 2 ];
 
@@ -183,6 +184,7 @@ struct __attribute__((aligned(64))) fd_slow_conn {
   uint peer_cid_cur_off              : 3; /* installed peer CID offset from peer_cid_base */
   uint peer_cid_rpt_off              : 3; /* highest retire_prior_to offset from peer_cid_base */
   uint pto_probe_budget              : 2; /* remaining cwnd-exempt PTO probes */
+  uint has_noack                     : 1; /* noack_rx is not empty */
 
   uint                    inflight_page_cnt;
   long                    last_rx_ts;
@@ -255,6 +257,9 @@ struct __attribute__((aligned(64))) fd_slow_conn {
 
   /* Peer Ed25519 identity */
   uchar                   peer_pubkey[ 32 ];
+
+  /* 1-RTT packets that we don't ACK, only used if has_noack */
+  fd_slow_noack_t         noack_rx;
 };
 
 typedef struct fd_slow_conn fd_slow_conn_t;
@@ -626,7 +631,8 @@ fd_slow_conn_discard_prev_rx_key( fd_slow_conn_t * conn );
 
 /* fd_slow_conn_rx_1rtt authenticates and decrypts a 1-RTT packet in
    place with key-phase trial decryption and replay checks.  Returns an
-   FD_SLOW_RX code, and sets out unless it is negative. */
+   FD_SLOW_RX code, and sets out unless it is negative.  The caller must
+   then call fd_slow_conn_rx_{ack,noack}_record. */
 
 int
 fd_slow_conn_rx_1rtt( fd_slow_conn_t *   conn,
@@ -728,6 +734,16 @@ fd_slow_conn_rx_ack_record( fd_slow_conn_t * conn,
   conn->last_rx_ts = now;
   fd_slow_conn_refresh_idle( conn, now );
   fd_slow_conn_refresh_keepalive( conn, now );
+}
+
+/* fd_slow_conn_rx_noack_record records a packet that we don't ACK, so
+   that the peer retransmits it */
+
+static inline void
+fd_slow_conn_rx_noack_record( fd_slow_conn_t * conn,
+                              ulong            pn ) {
+  fd_slow_noack_record( &conn->noack_rx, pn );
+  conn->has_noack = 1U;
 }
 
 /* 1-RTT ACK, Loss, and PTO helpers */

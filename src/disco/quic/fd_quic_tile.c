@@ -823,7 +823,8 @@ quic_rx_1rtt( fd_quic_ctx_t * ctx,
     return;
   }
 
-  if( !skip_ack ) fd_slow_conn_rx_ack_record( conn, pkt.pn, now, ack_eliciting, ctx->ack_delay_ns );
+  if( FD_LIKELY( !skip_ack ) ) fd_slow_conn_rx_ack_record( conn, pkt.pn, now, ack_eliciting, ctx->ack_delay_ns );
+  else                         fd_slow_conn_rx_noack_record( conn, pkt.pn );
   quic_conn_flush( ctx, tpu_conn );
 }
 

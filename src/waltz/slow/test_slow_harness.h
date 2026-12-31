@@ -218,6 +218,7 @@ struct slow_test_ep {
 
   ulong                     hs_tx_mtu;
   int                       pto_abort_enabled;
+  ulong                     skip_ack_stream_off; /* if nonzero, don't acknowledge STREAM frames from this offset on */
   void *                    hook_ctx;
   void (* on_tx_pkt)( void * ctx, slow_test_ep_t * ep,
                       uint self_ip4, ushort self_port,
@@ -737,6 +738,7 @@ slow_test_rx_1rtt( slow_test_ep_t * ep,
         ep->on_stream_rx( ep->hook_ctx, ep, conn, f.stream.stream_id,
                           f.stream.off, f.stream.data, f.stream.sz, f.stream.fin );
       }
+      if( ep->skip_ack_stream_off && f.stream.off >= ep->skip_ack_stream_off ) skip_ack = 1;
       break;
     }
 
@@ -813,6 +815,8 @@ slow_test_rx_1rtt( slow_test_ep_t * ep,
 
   if( !skip_ack ) {
     fd_slow_conn_rx_ack_record( conn, pkt.pn, now, ack_eliciting, ep->cfg.ack_delay_ns );
+  } else {
+    fd_slow_conn_rx_noack_record( conn, pkt.pn );
   }
 
   if( !conn->is_server && conn->hs_confirmed && conn->hs_idx != FD_SLOW_IDX_NULL ) {

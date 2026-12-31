@@ -641,6 +641,7 @@ votor_quic_rx_1rtt( fd_votor_tile_t * ctx,
   if( FD_UNLIKELY( !votor_rx_rl_take( pkt_rl, VOTOR_RX_PKT_RL_BURST, VOTOR_RX_PKT_RL_NS_PER_TOKEN, now ) ) ) {
     votor_quic_cnt_inc( ep, MIDX( COUNTER, VOTOR, CLIENT_PKT_RATE_LIMIT_DROPPED ),
                             MIDX( COUNTER, VOTOR, SERVER_PKT_RATE_LIMIT_DROPPED ), 1UL );
+    fd_slow_conn_rx_noack_record( conn, pkt.pn );
     votor_quic_sync_timers( ep, conn ); /* the packet may have updated keys */
     return;
   }
@@ -673,7 +674,8 @@ votor_quic_rx_1rtt( fd_votor_tile_t * ctx,
     return;
   }
 
-  if( !skip_ack ) fd_slow_conn_rx_ack_record( conn, pkt.pn, now, ack_eliciting, QUIC_ACK_DELAY_NS );
+  if( FD_LIKELY( !skip_ack ) ) fd_slow_conn_rx_ack_record( conn, pkt.pn, now, ack_eliciting, QUIC_ACK_DELAY_NS );
+  else                         fd_slow_conn_rx_noack_record( conn, pkt.pn );
   if( !ep->is_server && conn->hs_confirmed ) votor_quic_release_hs( ep, conn );
   if( fd_slow_conn_ctrl_pending( conn ) ) votor_quic_tx_1rtt_ctrl( ctx, ep, conn, now );
   votor_quic_sync_timers( ep, conn );

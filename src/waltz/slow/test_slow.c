@@ -2264,6 +2264,7 @@ FD_UNIT_TEST( crypto_ooo_5th_range_skips_ack ) {
   FD_TEST( hs.tls.rx[ 0 ].rcvd.cnt == 4U );
   FD_TEST( hs.ack_rx[ 0 ].largest_rx_pn == 4UL );
   FD_TEST( !fd_slow_ack_is_dup( &hs.ack_rx[ 0 ], 5UL ) );
+  FD_TEST(  fd_slow_noack_is_dup( &hs.noack_rx[ 0 ], 5UL ) );
 
   /* Overlapping OOO range merges into existing slot and IS ACKed */
   ulong fsz6 = fd_slow_enc_crypto( frame, sizeof(frame), 405UL, chunk, sizeof(chunk) );
@@ -3244,6 +3245,106 @@ FD_UNIT_TEST( key_limit_ping_completes_update ) {
   FD_TEST( sconn->key_phase != key_phase );
   FD_TEST( sconn->tx_key.aead_cnt < 8UL );
   FD_TEST( sconn->ack_rx.ack_needed == FD_SLOW_ACK_NONE );
+
+  slow_test_owned_ep_destroy( &cli );
+  slow_test_owned_ep_destroy( &srv );
+}
+
+/* Test: duplicates of a packet that is not acknowledged **************/
+
+/* noack_build_pkt builds a packet with a STREAM and a PATH_CHALLENGE */
+
+static ulong
+noack_build_pkt( fd_slow_conn_t * cconn,
+                 uchar            buf[ FD_SLOW_UDP_PAYLOAD_MAX ],
+                 ulong *          out_pn ) {
+  static uchar const challenge[ 8 ] = { 1, 2, 3, 4, 5, 6, 7, 8 };
+  uchar data[ 32 ] = {0};
+  fd_slow_tx_pkt_t pkt;
+  FD_TEST( fd_slow_tx_1rtt_begin( &pkt, buf, FD_SLOW_UDP_PAYLOAD_MAX, cconn ) );
+  FD_TEST( fd_slow_tx_pkt_stream( &pkt, 2UL, 600UL, data, sizeof(data), 0, 1 ) );
+  ulong n = fd_slow_enc_path_challenge( pkt.buf + pkt.payload_off, fd_slow_tx_pkt_rem( &pkt ), challenge );
+  FD_TEST( n );
+  pkt.payload_off   += n;
+  pkt.ack_eliciting  = 1U;
+  *out_pn = pkt.pktnum;
+  ulong sz = fd_slow_tx_pkt_finish( &pkt, 0UL );
+  FD_TEST( sz );
+  return sz;
+}
+
+FD_UNIT_TEST( noack_packet_dup ) {
+  long now = 33000000000L;
+  slow_test_cfg_t srv_cfg = { .is_server = 1, .conn_cnt = 8U, .handshake_cnt = 4U, .max_dgram_frame_sz = 1200UL };
+  slow_test_cfg_t cli_cfg = { .is_server = 0, .conn_cnt = 8U, .handshake_cnt = 4U, .max_dgram_frame_sz = 1200UL };
+  slow_test_owned_ep_t srv;
+  slow_test_owned_ep_t cli;
+  slow_test_owned_ep_create( &srv, &srv_cfg, 3301U, now );
+  slow_test_owned_ep_create( &cli, &cli_cfg, 3302U, now );
+
+  uint srv_ip = slow_test_ip4( 10, 33, 0, 1 );
+  uint cli_ip = slow_test_ip4( 10, 33, 0, 2 );
+  fd_slow_conn_t * cconn = slow_test_ep_connect( &cli.ep, srv_ip, 8000U, cli_ip, 43000U, NULL, now );
+  slow_test_pump_pair( &cli, &srv, &now, 20UL );
+  now += 40000000L;
+  slow_test_ep_service( &srv.ep, now );
+  slow_test_ep_service( &cli.ep, now );
+  slow_test_pump_pair( &cli, &srv, &now, 6UL );
+  fd_slow_conn_t * sconn = srv.ep.rec.last_conn;
+  FD_TEST( cconn->state == FD_SLOW_CONN_STATE_ACTIVE && sconn->state == FD_SLOW_CONN_STATE_ACTIVE );
+  FD_TEST( !srv.tx_q.cnt );
+
+  srv.ep.skip_ack_stream_off = 600UL;
+  ulong acked_pn   = sconn->ack_rx.largest_rx_pn;
+  ulong dup_before = srv.ep.metrics.pkt_dup_cnt;
+  uchar gap_buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
+  ulong gap_pn;
+  ulong gap_sz = noack_build_pkt( cconn, gap_buf, &gap_pn );
+  for( ulong i=0UL; i<5UL; i++ ) {
+    slow_test_ep_rx_pkt( &srv.ep, cli_ip, 43000U, srv_ip, 8000U, gap_buf, gap_sz, now );
+    FD_TEST( srv.tx_q.cnt               == 1UL ); /* the only PATH_RESPONSE */
+    FD_TEST( srv.ep.rec.stream_rx_cnt   == 1UL );
+    FD_TEST( srv.ep.metrics.pkt_dup_cnt == dup_before + i );
+  }
+  FD_TEST( sconn->ack_rx.largest_rx_pn == acked_pn );
+  FD_TEST( sconn->ack_rx.ack_needed    == FD_SLOW_ACK_NONE );
+
+  /* ACKs leave out gap_pn */
+  uchar msg[ 16 ] = {0};
+  slow_test_pkt_t p;
+  FD_TEST( slow_test_ep_send_dgram( &cli.ep, cconn, msg, sizeof(msg), NULL, now ) == SLOW_TEST_SEND_OK );
+  FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) );
+  slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  FD_TEST( sconn->ack_rx.largest_rx_pn == gap_pn + 1UL );
+  FD_TEST( srv.tx_q.cnt == 2UL );
+  fd_slow_ack_range_t ranges[ 8 ];
+  uint                range_cnt = fd_slow_ack_extract_ranges( &sconn->ack_rx, ranges, 8U );
+  FD_TEST( range_cnt >= 2U );
+  for( uint i=0U; i<range_cnt; i++ ) FD_TEST( gap_pn < ranges[ i ].lo || gap_pn > ranges[ i ].hi );
+  slow_test_ep_rx_pkt( &srv.ep, cli_ip, 43000U, srv_ip, 8000U, gap_buf, gap_sz, now );
+  FD_TEST( srv.tx_q.cnt == 2UL );
+
+  /* Retransmit in a new packet */
+  uchar retx_buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
+  ulong retx_pn;
+  ulong retx_sz = noack_build_pkt( cconn, retx_buf, &retx_pn );
+  FD_TEST( retx_pn > gap_pn );
+  srv.ep.skip_ack_stream_off = 0UL;
+  slow_test_ep_rx_pkt( &srv.ep, cli_ip, 43000U, srv_ip, 8000U, retx_buf, retx_sz, now );
+  FD_TEST( srv.tx_q.cnt                == 3UL );
+  FD_TEST( srv.ep.rec.stream_rx_cnt    == 2UL );
+  FD_TEST( sconn->ack_rx.largest_rx_pn == retx_pn );
+
+  /* Duplicate from before the window */
+  cconn->tx_pktnum += 2UL*FD_SLOW_ACK_WIN_BITS;
+  FD_TEST( slow_test_ep_send_dgram( &cli.ep, cconn, msg, sizeof(msg), NULL, now ) == SLOW_TEST_SEND_OK );
+  FD_TEST( slow_test_tx_q_pop( &cli.tx_q, &p ) );
+  slow_test_ep_rx_pkt( &srv.ep, p.src_ip4, p.src_port, p.dst_ip4, p.dst_port, p.buf, p.sz, now );
+  ulong tx_cnt = srv.tx_q.cnt;
+  slow_test_ep_rx_pkt( &srv.ep, cli_ip, 43000U, srv_ip, 8000U, gap_buf, gap_sz, now );
+  FD_TEST( srv.tx_q.cnt             == tx_cnt );
+  FD_TEST( srv.ep.rec.stream_rx_cnt == 2UL );
+  FD_TEST( sconn->state             == FD_SLOW_CONN_STATE_ACTIVE );
 
   slow_test_owned_ep_destroy( &cli );
   slow_test_owned_ep_destroy( &srv );

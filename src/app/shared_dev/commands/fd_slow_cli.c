@@ -201,6 +201,8 @@ fd_slow_cli_rx_1rtt( fd_slow_cli_t *    cli,
 
   if( FD_LIKELY( !skip_ack ) ) {
     fd_slow_conn_rx_ack_record( conn, pkt.pn, now, ack_eliciting, FD_SLOW_CLI_ACK_DELAY_NS );
+  } else {
+    fd_slow_conn_rx_noack_record( conn, pkt.pn );
   }
 }
 

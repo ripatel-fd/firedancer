@@ -321,6 +321,41 @@ FD_UNIT_TEST( delayed_ack_state_machine ) {
   FD_TEST( ack->ack_deadline==5000000L );
 }
 
+FD_UNIT_TEST( noack_window ) {
+  fd_slow_noack_t noack[1];
+  FD_TEST( fd_slow_noack_init( noack )==noack );
+
+  FD_TEST( !fd_slow_noack_is_dup( noack, 0UL ) );
+  FD_TEST( !fd_slow_noack_is_dup( noack, FD_SLOW_PN_MAX ) );
+  fd_slow_noack_record( noack, FD_SLOW_PN_MAX + 1UL );
+  FD_TEST( noack->largest_pn==FD_SLOW_PN_NONE );
+
+  /* Out of order */
+  fd_slow_noack_record( noack, 100UL );
+  fd_slow_noack_record( noack,  40UL );
+  fd_slow_noack_record( noack, 170UL );
+  fd_slow_noack_record( noack, 170UL );
+  FD_TEST( noack->largest_pn==170UL );
+  for( ulong pn=0UL; pn<400UL; pn++ ) {
+    FD_TEST( fd_slow_noack_is_dup( noack, pn )==( pn==40UL || pn==100UL || pn==170UL ) );
+  }
+
+  /* Too old */
+  fd_slow_noack_record( noack, 40UL + FD_SLOW_ACK_WIN_BITS );
+  for( ulong pn=0UL; pn<=40UL; pn++ ) FD_TEST( fd_slow_noack_is_dup( noack, pn ) );
+  FD_TEST( !fd_slow_noack_is_dup( noack,  41UL ) );
+  FD_TEST(  fd_slow_noack_is_dup( noack, 100UL ) );
+  FD_TEST(  fd_slow_noack_is_dup( noack, 170UL ) );
+  fd_slow_noack_record( noack, 3UL );
+  FD_TEST( noack->largest_pn==40UL + FD_SLOW_ACK_WIN_BITS );
+
+  /* Jump past the window */
+  fd_slow_noack_record( noack, 100000UL );
+  FD_TEST(  fd_slow_noack_is_dup( noack, 170UL ) );
+  FD_TEST( !fd_slow_noack_is_dup( noack, 100000UL - FD_SLOW_ACK_WIN_BITS + 1UL ) );
+  FD_TEST(  fd_slow_noack_is_dup( noack, 100000UL ) );
+}
+
 int
 main( int     argc,
       char ** argv ) {

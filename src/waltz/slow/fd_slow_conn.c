@@ -71,6 +71,7 @@ fd_slow_hs_init( fd_slow_hs_t * hs,
     hs->largest_acked_pn[ lvl ] = FD_SLOW_PN_NONE;
     hs->last_ae_tx_ts[ lvl ]    = -1L;
     fd_slow_ack_init( &hs->ack_rx[ lvl ] );
+    fd_slow_noack_init( &hs->noack_rx[ lvl ] );
     fd_slow_inflight_list_new( &hs->inflight[ lvl ] );
   }
 }
@@ -570,6 +571,8 @@ fd_slow_hs_rx_frames( fd_slow_conn_t *          conn,
 
   if( FD_LIKELY( !skip_ack ) ) {
     fd_slow_ack_recv( &hs->ack_rx[ enc_level ], pkt->pn, now, ack_eliciting, 0L );
+  } else {
+    fd_slow_noack_record( &hs->noack_rx[ enc_level ], pkt->pn );
   }
   conn->last_rx_ts = now;
   fd_slow_conn_refresh_idle( conn, now );
@@ -617,7 +620,8 @@ slow_hs_pkt_decrypt( fd_slow_conn_t *   conn,
   ulong trunc_pn = fd_slow_pn_read( work + pktnum_off, pn_len );
   ulong pn       = fd_slow_pn_decode( ack->largest_rx_pn, trunc_pn, pn_len );
   if( FD_UNLIKELY( pn == FD_SLOW_PN_NONE         ) ) return FD_SLOW_RX_DROP_DECRYPT;
-  if( FD_UNLIKELY( fd_slow_ack_is_dup( ack, pn ) ) ) return FD_SLOW_RX_DROP_DUP;
+  if( FD_UNLIKELY( fd_slow_ack_is_dup( ack, pn ) ||
+                   fd_slow_noack_is_dup( &hs->noack_rx[ enc_level ], pn ) ) ) return FD_SLOW_RX_DROP_DUP;
 
   ulong dec_sz = fd_slow_pkt_decrypt( work, pkt_sz, pktnum_off, pn, key->pkt, key->iv );
   if( FD_UNLIKELY( !dec_sz ) ) return slow_conn_aead_failed( conn, err );
@@ -714,7 +718,8 @@ fd_slow_hs_rx_client_retry( fd_slow_conn_t *          conn,
 
   /* RFC 9000 Section 17.2.5.2: ignore duplicate or late Retry packets. */
   if( FD_UNLIKELY( hs->has_rscid || (hs->has_keys & (1U<<FD_SLOW_ENC_HANDSHAKE)) ||
-                   hs->ack_rx[ 0 ].largest_rx_pn != FD_SLOW_PN_NONE ) ) {
+                   hs->ack_rx[ 0 ].largest_rx_pn != FD_SLOW_PN_NONE ||
+                   hs->noack_rx[ 0 ].largest_pn  != FD_SLOW_PN_NONE ) ) {
     return 1;
   }
 
@@ -773,6 +778,7 @@ fd_slow_conn_init( fd_slow_conn_t *           conn,
   conn->ctrl_sent_ts     = -1L;
   conn->last_ae_tx_ts    = -1L;
   fd_slow_ack_init( &conn->ack_rx );
+  fd_slow_noack_init( &conn->noack_rx );
   fd_slow_rtt_init( &conn->rtt );
   fd_slow_cc_init( &conn->cc );
   fd_slow_inflight_list_new( &conn->inflight );
@@ -969,6 +975,7 @@ fd_slow_conn_rx_1rtt( fd_slow_conn_t *   conn,
 
   /* Reject duplicate packet numbers before AEAD decryption. */
   if( FD_UNLIKELY( fd_slow_ack_is_dup( &conn->ack_rx, pn ) ) ) return FD_SLOW_RX_DROP_DUP;
+  if( FD_UNLIKELY( conn->has_noack && fd_slow_noack_is_dup( &conn->noack_rx, pn ) ) ) return FD_SLOW_RX_DROP_DUP;
 
   ulong dec_sz = 0UL;
   int   rc     = slow_conn_rx_open( conn, buf, sz, pktnum_off, pn, now, &dec_sz, err );

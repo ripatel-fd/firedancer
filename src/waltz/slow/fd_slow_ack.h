@@ -33,6 +33,15 @@ typedef struct fd_slow_ack fd_slow_ack_t;
 
 FD_STATIC_ASSERT( sizeof(fd_slow_ack_t) == 64UL, fengshui );
 
+/* fd_slow_noack_t deduplicates received packets that we don't ACK */
+
+struct fd_slow_noack {
+  ulong largest_pn;                     /* highest recorded PN, or FD_SLOW_PN_NONE */
+  ulong mask[ FD_SLOW_ACK_WIN_WORDS ];  /* bit k marks largest_pn minus k as recorded */
+};
+
+typedef struct fd_slow_noack fd_slow_noack_t;
+
 FD_PROTOTYPES_BEGIN
 
 /* fd_slow_ack_init resets ack to an empty receive window and returns
@@ -67,6 +76,29 @@ fd_slow_ack_is_dup( fd_slow_ack_t const * ack,
   if( FD_UNLIKELY( delta >= FD_SLOW_ACK_WIN_BITS ) ) return 1;
   return (int)((ack->mask[ delta >> 6 ] >> (delta & 63UL)) & 1UL);
 }
+
+static inline fd_slow_noack_t *
+fd_slow_noack_init( fd_slow_noack_t * noack ) {
+  noack->largest_pn = FD_SLOW_PN_NONE;
+  for( ulong i=0UL; i<FD_SLOW_ACK_WIN_WORDS; i++ ) noack->mask[ i ] = 0UL;
+  return noack;
+}
+
+/* fd_slow_noack_is_dup returns 1 if pn was recorded or is too old */
+
+FD_FN_PURE static inline int
+fd_slow_noack_is_dup( fd_slow_noack_t const * noack,
+                      ulong                   pn ) {
+  ulong hi = noack->largest_pn;
+  if( FD_LIKELY( hi == FD_SLOW_PN_NONE || pn > hi ) ) return 0;
+  ulong delta = hi - pn;
+  if( FD_UNLIKELY( delta >= FD_SLOW_ACK_WIN_BITS ) ) return 1;
+  return (int)((noack->mask[ delta >> 6 ] >> (delta & 63UL)) & 1UL);
+}
+
+void
+fd_slow_noack_record( fd_slow_noack_t * noack,
+                      ulong             pn );
 
 /* fd_slow_ack_should_send returns 1 if an ACK frame is due at now, 0
    otherwise. */

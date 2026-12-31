@@ -404,6 +404,7 @@ rx_1rtt( fd_slow_udp_t * ep,
     return;
   }
   if( !skip ) fd_slow_conn_rx_ack_record( c, rx_pkt.pn, now, ae, ACK_DELAY_NS );
+  else        fd_slow_conn_rx_noack_record( c, rx_pkt.pn );
   if( !c->is_server && c->hs_confirmed && c->hs_idx != FD_SLOW_IDX_NULL ) {
     release_hs( ep, c );
   }

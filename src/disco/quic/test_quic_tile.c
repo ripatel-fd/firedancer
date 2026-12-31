@@ -1699,8 +1699,8 @@ test_gap_skip_ack_and_conn_close_drain( void ) {
 }
 
 static void
-test_key_limit( void ) {
-  FD_LOG_NOTICE(( "test_key_limit" ));
+test_key_limit_and_dup( void ) {
+  FD_LOG_NOTICE(( "test_key_limit_and_dup" ));
 
   struct tile_harness th;
   tile_harness_init( &th, 0 /* retry=0 */ );
@@ -1728,6 +1728,24 @@ test_key_limit( void ) {
   quic_service_timers( th.ctx );
   pump_tile_to_cli( &th, &cli, now );
   FD_TEST( srv_c->conn->ack_rx.ack_needed == FD_SLOW_ACK_NONE );
+
+  /* Duplicates of a packet that is not acknowledged */
+  uchar            data[ 64 ]     = {0};
+  uchar            challenge[ 8 ] = {0};
+  uchar            buf[ FD_SLOW_UDP_PAYLOAD_MAX ];
+  fd_slow_tx_pkt_t pkt;
+  FD_TEST( fd_slow_tx_1rtt_begin( &pkt, buf, sizeof(buf), c ) );
+  FD_TEST( fd_slow_tx_pkt_stream( &pkt, c->tx_next_uni_stream_id, 600UL, data, sizeof(data), 0, 1 ) );
+  ulong n = fd_slow_enc_path_challenge( pkt.buf + pkt.payload_off, fd_slow_tx_pkt_rem( &pkt ), challenge );
+  FD_TEST( n );
+  pkt.payload_off += n;
+  ulong sz = fd_slow_tx_pkt_finish( &pkt, 0UL );
+  FD_TEST( sz );
+  ulong tx_before  = FD_MCNT_GET( QUIC, PKT_TX );
+  ulong dup_before = FD_MCNT_GET( QUIC, PKT_DROPPED_DUPLICATE );
+  for( ulong i=0UL; i<4UL; i++ ) tile_inject_udp( &th, DST_PROTO_TPU_QUIC, cli_ip4, cli_port, srv_ip4, srv_port, buf, sz );
+  FD_TEST( FD_MCNT_GET( QUIC, PKT_TX                ) == tx_before  + 1UL );
+  FD_TEST( FD_MCNT_GET( QUIC, PKT_DROPPED_DUPLICATE ) == dup_before + 3UL );
 
   /* Exhaust key with an unacknowledged key update */
   FD_TEST( slow_test_ep_key_update( &cli.ep, c ) == 0 );
@@ -2038,7 +2056,7 @@ main( int     argc,
   test_hs_qos_reasm_cap_retry_and_bogon();
   test_ssl_key_log_file();
   test_gap_skip_ack_and_conn_close_drain();
-  test_key_limit();
+  test_key_limit_and_dup();
   test_pkt_retransmitted_metric();
   test_metrics_write_twice();
 

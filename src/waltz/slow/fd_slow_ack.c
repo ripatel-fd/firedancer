@@ -36,6 +36,34 @@ schedule_ack( fd_slow_ack_t * ack,
   }
 }
 
+/* window_slide makes room for dist newer packet numbers */
+
+static inline void
+window_slide( ulong mask[ FD_SLOW_ACK_WIN_WORDS ],
+              ulong dist ) {
+  ulong words = dist >> 6;
+  ulong bits  = dist & 63UL;
+  for( ulong i=FD_SLOW_ACK_WIN_WORDS; i--; ) { /* top word first */
+    ulong w1  = i >= words ? mask[ i-words     ] : 0UL;
+    ulong w0  = i >  words ? mask[ i-words-1UL ] : 0UL;
+    mask[ i ] = (w1 << bits) | ((w0 >> 1) >> (63UL - bits)); /* bits may be 0 */
+  }
+}
+
+void
+fd_slow_noack_record( fd_slow_noack_t * noack,
+                      ulong             pn ) {
+  if( FD_UNLIKELY( pn > FD_SLOW_PN_MAX || fd_slow_noack_is_dup( noack, pn ) ) ) return;
+
+  ulong hi = noack->largest_pn;
+  if( hi == FD_SLOW_PN_NONE || pn > hi ) {
+    window_slide( noack->mask, pn - hi );
+    noack->largest_pn = hi = pn;
+  }
+  ulong delta = hi - pn;
+  noack->mask[ delta >> 6 ] |= 1UL << (delta & 63UL);
+}
+
 /* recv_slow handles a first packet other than 0, skipped packet numbers,
    and out-of-order packets.  It is out of line to keep the in-order path
    small. */
@@ -52,14 +80,7 @@ recv_slow( fd_slow_ack_t * ack,
   ulong   hi    = ack->largest_rx_pn;
   int     first = hi == FD_SLOW_PN_NONE;
   if( first || pn > hi ) {
-    /* Slide the window forward, top word first */
-    ulong words = (pn - hi) >> 6;
-    ulong bits  = (pn - hi) & 63UL;
-    for( ulong i=FD_SLOW_ACK_WIN_WORDS; i--; ) {
-      ulong w1  = i >= words ? mask[ i-words     ] : 0UL;
-      ulong w0  = i >  words ? mask[ i-words-1UL ] : 0UL;
-      mask[ i ] = (w1 << bits) | ((w0 >> 1) >> (63UL - bits)); /* bits may be 0 */
-    }
+    window_slide( mask, pn - hi );
     ack->largest_rx_pn = hi = pn;
     ack->largest_rx_ts = now;
   }
