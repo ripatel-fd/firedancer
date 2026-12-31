@@ -18,6 +18,7 @@
 #include "fd_fec_resolver.h"
 #include "fd_stake_ci.h"
 #include "fd_rnonce_ss.h"
+#include "fd_shred_qos.h"
 #include "fd_shred_tile.h"
 #include "../store/fd_store.h"
 #include "../keyguard/fd_keyload.h"
@@ -102,6 +103,14 @@
 #define IN_KIND_ROOTEDR (11UL) /* Alpenglow */
 #define IN_KIND_ADMIN   (12UL)
 
+#define QOS_SLOT_CNT    (8192UL)
+
+/* If there is always more to receive, process a queued shred every
+   QOS_RX_BURST shreds or QOS_POLL_MAX polls */
+#define QOS_RX_BURST    (64UL)
+#define QOS_POLL_MAX    (1024UL)
+#define QOS_REQUEUE_MAX (64UL)
+
 #define NET_OUT_IDX     1
 #define SIGN_OUT_IDX    2
 #define IN_LINK_MAX     33UL
@@ -174,6 +183,15 @@ typedef struct {
   ulong                      slot_max;
   ulong                      future_slot;
 
+  fd_shred_qos_t * qos;
+  ulong            qos_rx_cnt;   /* since last dequeue */
+  ulong            qos_poll_cnt; /* since last dequeue */
+  int              qos_stale;    /* staked node IPs changed */
+  long             qos_refresh_ts;
+  long             qos_refresh_ticks;
+  int              staked;
+  ulong            stake_epoch;
+
   ulong poh_in_expect_seq;
 
   ushort net_id;
@@ -223,6 +241,7 @@ typedef struct {
   /* These seeds get generated in privileged_init but used in
      unprivileged_init, so we store them here in between. */
   ulong resolver_seed;
+  ulong qos_seed;
   ulong shred_dest_seed;
 
   fd_shred_in_ctx_t in[ IN_LINK_MAX ];
@@ -369,11 +388,39 @@ scratch_footprint( fd_topo_tile_t const * tile ) {
   l = FD_LAYOUT_APPEND( l, fd_stake_ci_align(),              fd_stake_ci_footprint()                 );
   l = FD_LAYOUT_APPEND( l, fd_fec_resolver_align(),          fec_resolver_footprint                  );
   l = FD_LAYOUT_APPEND( l, fd_shredder_align(),              fd_shredder_footprint()                 );
+  l = FD_LAYOUT_APPEND( l, fd_shred_qos_align(),             fd_shred_qos_footprint( QOS_SLOT_CNT )  );
   return FD_LAYOUT_FINI( l, scratch_align() );
+}
+
+/* refresh_stakes updates whether we are staked, and the set of staked
+   node IPs */
+
+static void
+refresh_stakes( fd_shred_ctx_t * ctx ) {
+  fd_shred_dest_t *   sdest = ctx->stake_ci->epoch_info[ ctx->stake_epoch%2UL ].sdest;
+  fd_shred_dest_idx_t self  = fd_shred_dest_pubkey_to_idx( sdest, ctx->identity_key );
+  ctx->staked = self!=FD_SHRED_DEST_NO_DEST && (ulong)self<fd_shred_dest_cnt_staked( sdest );
+
+  ulong max = 0UL;
+  for( ulong i=0UL; i<2UL; i++ ) max += fd_shred_dest_cnt_staked( ctx->stake_ci->epoch_info[ i ].sdest );
+  fd_shred_qos_known_reset( ctx->qos, max );
+  for( ulong i=0UL; i<2UL; i++ ) {
+    fd_shred_dest_t * sd = ctx->stake_ci->epoch_info[ i ].sdest;
+    for( ulong j=0UL; j<fd_shred_dest_cnt_staked( sd ); j++ ) {
+      fd_shred_qos_known_insert( ctx->qos, fd_shred_dest_idx_to_dest( sd, (fd_shred_dest_idx_t)j )->ip4 );
+    }
+  }
 }
 
 static inline void
 during_housekeeping( fd_shred_ctx_t * ctx ) {
+  long now = fd_tickcount();
+  if( FD_UNLIKELY( ctx->qos_stale && now>=ctx->qos_refresh_ts ) ) {
+    refresh_stakes( ctx );
+    ctx->qos_stale      = 0;
+    ctx->qos_refresh_ts = now+ctx->qos_refresh_ticks;
+  }
+
   if( FD_UNLIKELY( fd_keyswitch_state_query( ctx->keyswitch )==FD_KEYSWITCH_STATE_SWITCH_PENDING ) ) {
     ulong seq_must_complete = ctx->keyswitch->param;
 
@@ -387,6 +434,7 @@ during_housekeeping( fd_shred_ctx_t * ctx ) {
 
     memcpy( ctx->identity_key->uc, ctx->keyswitch->bytes, 32UL );
     fd_stake_ci_set_identity( ctx->stake_ci, ctx->identity_key );
+    refresh_stakes( ctx );
     fd_keyswitch_state( ctx->keyswitch, FD_KEYSWITCH_STATE_COMPLETED );
   }
 }
@@ -410,6 +458,9 @@ metrics_write( fd_shred_ctx_t * ctx ) {
   FD_MCNT_SET  ( SHRED, PARENT_BLOCK_ID_ZEROED, ctx->metrics->invalid_block_id_cnt         );
 
   FD_MCNT_ENUM_COPY( SHRED, PROCESSED,      ctx->metrics->shred_processing_result      );
+  FD_MCNT_ENUM_COPY( SHRED, QOS_RX,         ctx->qos->metrics.rx_cnt                   );
+  FD_MCNT_ENUM_COPY( SHRED, QOS_DROPPED,    ctx->qos->metrics.drop_cnt                 );
+  FD_MCNT_SET      ( SHRED, QOS_SOURCE_DEMOTED, ctx->qos->metrics.demote_cnt           );
 }
 
 static inline int
@@ -800,8 +851,11 @@ alpenglow_marker:
       ctx->metrics->turbine_rcv_bytes += sz;
     }
 
-    fd_memcpy( ctx->shred_buffer, dcache_entry+hdr_sz, dgram_sz );
-    ctx->shred_buffer_sz = dgram_sz;
+    fd_shred_qos_slot_t * slot   = fd_shred_qos_stage( ctx->qos );
+    ulong                 buf_sz = fd_ulong_min( dgram_sz, FD_SHRED_QOS_BUF_SZ );
+    fd_memcpy( slot->buf, dcache_entry+hdr_sz, buf_sz );
+    slot->sz      = (ushort)buf_sz;
+    slot->src_ip4 = fd_disco_netmux_sig_ip( sig );
   }
 }
 
@@ -1037,6 +1091,237 @@ complete_fec_set( fd_shred_ctx_t *         ctx,
   if( FD_LIKELY( !is_leader && set->turbine_shred_rcvd ) ) fan_out( ctx, stem, set, is_leader, 0, tsorig );
 }
 
+/* is_future_hint returns 1 if a Turbine shred past slot_max tells us
+   where to catch up to.  The repair tile ignores these if staked. */
+
+static inline int
+is_future_hint( fd_shred_ctx_t const * ctx,
+                fd_shred_t const *     shred ) {
+  return !ctx->staked &&
+         shred->version==ctx->shredder->shred_version &&
+         shred->slot>ctx->future_slot &&
+         ctx->new_root<ULONG_MAX &&
+         shred->slot>=ctx->new_root+ctx->slot_max;
+}
+
+/* qos_source identifies the sender of a shred.  Turbine and repair count
+   as separate sources. */
+
+static inline uint
+qos_source( fd_shred_qos_slot_t const * slot ) {
+  return slot->requested ? ~slot->src_ip4 : slot->src_ip4;
+}
+
+static void
+process_shred( fd_shred_ctx_t *            ctx,
+               fd_stem_context_t *         stem,
+               fd_shred_qos_slot_t const * slot ) {
+  ulong fanout = 200UL; /* Default Agave's DATA_PLANE_FANOUT = 200UL */
+
+  ulong              sig    = slot->sig;
+  ulong              tsorig = slot->tsorig;
+  fd_shred_t const * shred  = (fd_shred_t const *)slot->buf; /* Parsed in during_frag */
+  ulong max_shred_idx = ctx->current_max_shred_idx;
+  if( FD_UNLIKELY( shred->slot< ctx->current_max_shred_idx_start_slot ) ) max_shred_idx = ctx->prev_max_shred_idx;
+  if( FD_UNLIKELY( shred->slot>=ctx->next_max_shred_idx_start_slot    ) ) max_shred_idx = ctx->next_max_shred_idx;
+
+  fd_epoch_leaders_t const * lsched = fd_stake_ci_get_lsched_for_slot( ctx->stake_ci, shred->slot );
+  if( FD_UNLIKELY( !lsched      ) ) { ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_LEADER_UNKNOWN_IDX ]++; return; }
+
+  fd_pubkey_t const * slot_leader = fd_epoch_leaders_get( lsched, shred->slot );
+  if( FD_UNLIKELY( !slot_leader ) ) { ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_LEADER_UNKNOWN_IDX ]++; return; } /* Count this as bad slot too */
+
+  /* Our own block echoed back by a relay: we already have it, so skip
+     the verify and recovery.  Repair responses for our own slots are
+     kept, so a restarted leader can repair its block. */
+  if( FD_UNLIKELY( fd_disco_netmux_sig_proto( sig )!=DST_PROTO_REPAIR && fd_memeq( slot_leader, ctx->identity_key, sizeof(fd_pubkey_t) ) ) ) {
+    ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_OWN_LEADER_ECHOED_IDX ]++;
+    return;
+  }
+
+  fd_fec_set_t const * out_fec_set[1];
+  fd_shred_t const   * out_shred[1];
+  fd_fec_resolver_spilled_t spilled_fec = { 0 };
+  int  from_repair = slot->from_repair;
+  uint nonce       = slot->nonce;
+
+  uint shred_source = fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR
+                    ? fd_uint_if( from_repair, FD_FEC_RESOLVER_SHRED_SRC_REPAIR, FD_FEC_RESOLVER_SHRED_SRC_BAD_REPAIR )
+                    : FD_FEC_RESOLVER_SHRED_SRC_TURBINE;
+
+  ulong invalid_cnt = fd_fec_resolver_invalid_cnt( ctx->resolver );
+  long add_shred_timing  = -fd_tickcount();
+  int rv = fd_fec_resolver_add_shred( ctx->resolver, shred, slot->sz, max_shred_idx, shred_source, slot_leader->uc, out_fec_set, out_shred, &ctx->out_merkle_roots[0], &spilled_fec );
+  add_shred_timing      +=  fd_tickcount();
+
+  fd_histf_sample( ctx->metrics->add_shred_timing, (ulong)add_shred_timing );
+  ctx->metrics->shred_processing_result[ rv + FD_FEC_RESOLVER_ADD_SHRED_RETVAL_OFF+FD_SHRED_ADD_SHRED_EXTRA_RETVAL_CNT ]++;
+  int invalid = fd_fec_resolver_invalid_cnt( ctx->resolver )!=invalid_cnt;
+
+  if( FD_UNLIKELY( ctx->shred_out_idx!=ULONG_MAX &&
+                   spilled_fec.slot!=0 ) ) {
+    /* We've spilled an in-progress FEC set in the fec_resolver. We
+       need to let repair know to clear out it's cached info for that
+       fec set and re-repair those shreds. */
+    fd_fec_evicted_t * evicted_msg = (fd_fec_evicted_t *)fd_type_pun( fd_chunk_to_laddr( ctx->shred_out_mem, ctx->shred_out_chunk ) );
+    evicted_msg->slot        = spilled_fec.slot;
+    evicted_msg->fec_set_idx = spilled_fec.fec_set_idx;
+    fd_memcpy( evicted_msg->merkle_root.uc, spilled_fec.merkle_root->hash, sizeof(fd_hash_t) );
+
+    fd_stem_publish( stem, ctx->shred_out_idx, SHRED_SIG_FEC_EVICTED, ctx->shred_out_chunk, sizeof(fd_fec_evicted_t), 0, tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
+    ctx->shred_out_chunk = fd_dcache_compact_next( ctx->shred_out_chunk, sizeof(fd_fec_evicted_t), ctx->shred_out_chunk0, ctx->shred_out_wmark );
+  }
+
+  /* Send repair future slots past max_live_slots so that unstaked
+     nodes can catch up. */
+
+  if( FD_UNLIKELY( rv==FD_FEC_RESOLVER_SHRED_IGNORED &&
+                   shred_source==FD_FEC_RESOLVER_SHRED_SRC_TURBINE &&
+                   is_future_hint( ctx, shred ) ) ) {
+    fd_bmtree_node_t root[1];
+    int signed_ = fd_shred_merkle_root( shred, ctx->bmtree_mem, root ) &&
+                  FD_ED25519_SUCCESS==fd_ed25519_verify( root->hash, FD_SHRED_MERKLE_ROOT_SZ, shred->signature, slot_leader->uc, ctx->sha512 );
+    invalid = !signed_;
+    if( FD_LIKELY( signed_ ) ) {
+      ctx->future_slot = shred->slot;
+      fd_stem_publish( stem, ctx->shred_out_idx, fd_shred_sig_future( shred->slot ), 0UL, 0UL, 0UL, tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
+    }
+  }
+
+  if( FD_UNLIKELY( invalid && ( slot->cls<FD_SHRED_QOS_FAIR || slot->cls==FD_SHRED_QOS_CLASS_DEMOTED ) ) ) {
+    fd_shred_qos_demote( ctx->qos, qos_source( slot ), fd_tickcount() );
+  }
+
+  if( FD_LIKELY( ctx->shred_out_idx!=ULONG_MAX
+                 && ( ( rv==FD_FEC_RESOLVER_SHRED_OKAY )
+                    | ( rv==FD_FEC_RESOLVER_SHRED_COMPLETES )
+                    | ( rv==FD_FEC_RESOLVER_SHRED_DUPLICATE )
+                    | ( rv==FD_FEC_RESOLVER_SHRED_EQUIVOC   ) ) ) ) {
+
+    /* Construct the sig from fec_resolver result and shred source. */
+
+    ulong _sig = fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR
+                   ? ( from_repair /*nonce_okay*/ ? SHRED_SIG_SRC_REPAIR : SHRED_SIG_SRC_BAD_REPAIR )
+                   : ( SHRED_SIG_SRC_TURBINE );
+    _sig = ((ulong)rv << 32UL) | _sig;
+
+    /* Copy the full shred into the frag and publish. */
+
+    fd_shred_base_t * shred_msg = (fd_shred_base_t *)fd_chunk_to_laddr( ctx->shred_out_mem, ctx->shred_out_chunk );
+    memcpy(  shred_msg->shred_, shred, fd_shred_sz( shred ) );
+    memcpy( &shred_msg->merkle_root, ctx->out_merkle_roots[0].hash, sizeof(fd_hash_t) );
+    if( FD_UNLIKELY( fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR ) ) { shred_msg->rnonce = nonce; }
+
+    ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
+    fd_stem_publish( stem, ctx->shred_out_idx, _sig, ctx->shred_out_chunk, sizeof(fd_shred_base_t), 0UL, tsorig, tspub );
+    ctx->shred_out_chunk = fd_dcache_compact_next( ctx->shred_out_chunk, sizeof(fd_shred_base_t), ctx->shred_out_chunk0, ctx->shred_out_wmark );
+  }
+
+  if( FD_LIKELY( fd_disco_netmux_sig_proto( sig ) != DST_PROTO_REPAIR &&
+               ( (rv==FD_FEC_RESOLVER_SHRED_OKAY) | (rv==FD_FEC_RESOLVER_SHRED_COMPLETES) ) ) ) {
+    /* Relay this shred */
+    if( FD_UNLIKELY( ctx->rtx_fseq && shred->slot>ctx->rtx_slot ) ) {
+      ctx->rtx_slot = shred->slot;
+      fd_fseq_update( ctx->rtx_fseq, shred->slot );
+    }
+    ulong max_dest_cnt[1];
+    do {
+      /* If we've validated the shred and it COMPLETES but we can't
+        compute the destination for whatever reason, don't forward
+        the shred, but still send it to the blockstore. */
+      fd_shred_dest_t * sdest = fd_stake_ci_get_sdest_for_slot( ctx->stake_ci, shred->slot );
+      if( FD_UNLIKELY( !sdest ) ) break;
+      fd_shred_dest_idx_t * dests = fd_shred_dest_compute_children( sdest, &shred, 1UL, ctx->scratchpad_dests, 1UL, fanout, fanout, max_dest_cnt );
+      if( FD_UNLIKELY( !dests ) ) break;
+
+      for( ulong i=0UL; i<ctx->adtl_dests_retransmit_cnt; i++ ) send_shred( ctx, stem, *out_shred, ctx->adtl_dests_retransmit+i, tsorig );
+      for( ulong j=0UL; j<*max_dest_cnt; j++ ) send_shred( ctx, stem, *out_shred, fd_shred_dest_idx_to_dest( sdest, dests[ j ] ), tsorig );
+    } while( 0 );
+  }
+
+  if( FD_LIKELY( rv!=FD_FEC_RESOLVER_SHRED_COMPLETES ) ) return;
+
+  FD_TEST( ctx->fec_sets <= *out_fec_set );
+  complete_fec_set( ctx, stem, (ulong)(*out_fec_set - ctx->fec_sets), &ctx->out_merkle_roots[0], 0, tsorig );
+}
+
+/* classify_shred returns the QoS class of a received shred, or CLASS_NONE
+   if it needs no crypto */
+
+static uint
+classify_shred( fd_shred_ctx_t *            ctx,
+                fd_shred_qos_slot_t const * slot,
+                long                        now ) {
+  fd_shred_t const * shred     = (fd_shred_t const *)slot->buf;
+  int                requested = slot->requested;
+
+  int cost = fd_fec_resolver_query_cost( ctx->resolver, shred );
+  if( FD_UNLIKELY( cost==FD_FEC_RESOLVER_COST_NONE && !requested ) ) {
+    if( FD_LIKELY( fd_disco_netmux_sig_proto( slot->sig )==DST_PROTO_REPAIR || !is_future_hint( ctx, shred ) ) ) return FD_SHRED_QOS_CLASS_NONE;
+    cost = FD_FEC_RESOLVER_COST_VERIFY;
+  }
+
+  int is_leader = 0;
+  int is_known  = fd_shred_qos_is_known( ctx->qos, slot->src_ip4 );
+  if( FD_UNLIKELY( cost==FD_FEC_RESOLVER_COST_VERIFY && !requested ) ) {
+    fd_epoch_leaders_t const * lsched = fd_stake_ci_get_lsched_for_slot( ctx->stake_ci, shred->slot );
+    fd_pubkey_t const *        leader = lsched ? fd_epoch_leaders_get( lsched, shred->slot ) : NULL;
+    if( FD_UNLIKELY( !leader || fd_memeq( leader, ctx->identity_key, sizeof(fd_pubkey_t) ) ) ) return FD_SHRED_QOS_CLASS_NONE;
+    fd_shred_dest_t *   sdest = fd_stake_ci_get_sdest_for_slot( ctx->stake_ci, shred->slot );
+    fd_shred_dest_idx_t idx   = fd_shred_dest_pubkey_to_idx( sdest, leader );
+    is_leader = slot->src_ip4 && fd_shred_dest_idx_to_dest( sdest, idx )->ip4==slot->src_ip4;
+  }
+
+  int known = requested | is_leader | is_known;
+  int demoted = known && fd_shred_qos_is_demoted( ctx->qos, qos_source( slot ), now );
+  int cheap   = cost==FD_FEC_RESOLVER_COST_MERKLE;
+  if( FD_UNLIKELY( !known || demoted ) ) {
+    if( cheap ) return FD_SHRED_QOS_CLASS_CHEAP;
+    return demoted ? FD_SHRED_QOS_CLASS_DEMOTED : FD_SHRED_QOS_CLASS_OTHER;
+  }
+  if( FD_LIKELY( requested | cheap ) ) return FD_SHRED_QOS_CLASS_FAST;
+  return is_leader ? FD_SHRED_QOS_CLASS_LEADER : FD_SHRED_QOS_CLASS_STAKED;
+}
+
+/* rx_shred processes the staged shred right away if the tile is idle, or
+   queues it */
+
+static void
+rx_shred( fd_shred_ctx_t *    ctx,
+          fd_stem_context_t * stem,
+          ulong               sig ) {
+  fd_shred_qos_slot_t * slot  = fd_shred_qos_stage( ctx->qos );
+  fd_shred_t const *    shred = (fd_shred_t const *)slot->buf;
+  slot->sig         = sig;
+  slot->tsorig      = ctx->tsorig;
+  slot->nonce       = UINT_MAX;
+  slot->from_repair = 0;
+  slot->requested   = 0;
+
+  ulong shred_sz = fd_shred_sz( shred );
+  if( FD_UNLIKELY( (fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR) & (slot->sz>=shred_sz+sizeof(uint)) ) ) {
+    slot->nonce = FD_LOAD( uint, slot->buf + shred_sz );
+    long est_now_ns = fd_log_wallclock(); /* TODO: switch to fd_clock for performance */
+    int  slot_complete = fd_shred_is_data( fd_shred_type( shred->variant ) ) && (shred->data.flags & FD_SHRED_DATA_FLAG_SLOT_COMPLETE);
+    int  nonce_okay = fd_rnonce_ss_verify( ctx->repair_nonce_ss, slot->nonce, shred->slot, shred->idx, slot_complete, est_now_ns );
+    ctx->metrics->bad_nonce += (ulong)(!nonce_okay);
+    slot->from_repair = (uchar)nonce_okay;
+    /* Partial replies to highest shred requests fail the above */
+    slot->requested = (uchar)( nonce_okay || fd_rnonce_ss_verify( ctx->repair_nonce_ss, slot->nonce, shred->slot, shred->idx, 1, est_now_ns ) );
+  }
+
+  uint cls = classify_shred( ctx, slot, fd_tickcount() );
+  slot->cls = (uchar)cls;
+  if( FD_LIKELY( cls<FD_SHRED_QOS_CLASS_CNT ) ) ctx->qos->metrics.rx_cnt[ cls ]++;
+
+  if( FD_LIKELY( cls==FD_SHRED_QOS_CLASS_NONE || ( stem->caught_up && cls<fd_shred_qos_first( ctx->qos ) ) ) ) {
+    process_shred( ctx, stem, slot );
+    return;
+  }
+  fd_shred_qos_push( ctx->qos, cls );
+  ctx->qos_rx_cnt++;
+}
+
 static int
 has_shred_destination( fd_shred_dest_weighted_t const * dests,
                        ulong                            dest_cnt,
@@ -1094,6 +1379,8 @@ after_frag( fd_shred_ctx_t *    ctx,
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_EPOCH ) ) {
     fd_stake_ci_epoch_msg_fini( ctx->stake_ci );
+    ctx->stake_epoch = ctx->stake_ci->scratch->epoch;
+    refresh_stakes( ctx );
     return;
   }
 
@@ -1103,6 +1390,7 @@ after_frag( fd_shred_ctx_t *    ctx,
   }
 
   if( FD_UNLIKELY( ctx->in_kind[ in_idx ]==IN_KIND_GOSSIP ) ) {
+    ctx->qos_stale = 1;
     if( ctx->gossip_upd_buf->tag==FD_GOSSIP_UPDATE_TAG_CONTACT_INFO ) {
       fd_gossip_contact_info_t const * ci = ctx->gossip_upd_buf->contact_info->value;
       fd_ip4_port_t tvu_addr;
@@ -1161,143 +1449,39 @@ after_frag( fd_shred_ctx_t *    ctx,
     return;
   }
 
-  ulong fanout = 200UL; /* Default Agave's DATA_PLANE_FANOUT = 200UL */
+  rx_shred( ctx, stem, sig );
+}
 
-  if( FD_LIKELY( ctx->in_kind[ in_idx ]==IN_KIND_NET ) ) {
-    uchar * shred_buffer    = ctx->shred_buffer;
-    ulong   shred_buffer_sz = ctx->shred_buffer_sz;
+static inline void
+after_credit( fd_shred_ctx_t *    ctx,
+              fd_stem_context_t * stem,
+              int *               opt_poll_in,
+              int *               charge_busy ) {
+  ctx->qos_poll_cnt++;
+  if( FD_LIKELY( !stem->caught_up && ctx->qos_rx_cnt<QOS_RX_BURST && ctx->qos_poll_cnt<QOS_POLL_MAX ) ) return;
+  fd_shred_qos_slot_t * slot = fd_shred_qos_pop( ctx->qos );
+  if( FD_LIKELY( !slot ) ) return;
+  ctx->qos_rx_cnt   = 0UL;
+  ctx->qos_poll_cnt = 0UL;
 
-    /* Parsed in during_frag */
-    fd_shred_t const * shred = (fd_shred_t const *)shred_buffer;
-    ulong max_shred_idx = ctx->current_max_shred_idx;
-    if( FD_UNLIKELY( shred->slot< ctx->current_max_shred_idx_start_slot ) ) max_shred_idx = ctx->prev_max_shred_idx;
-    if( FD_UNLIKELY( shred->slot>=ctx->next_max_shred_idx_start_slot    ) ) max_shred_idx = ctx->next_max_shred_idx;
-
-    fd_epoch_leaders_t const * lsched = fd_stake_ci_get_lsched_for_slot( ctx->stake_ci, shred->slot );
-    if( FD_UNLIKELY( !lsched      ) ) { ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_LEADER_UNKNOWN_IDX ]++; return; }
-
-    fd_pubkey_t const * slot_leader = fd_epoch_leaders_get( lsched, shred->slot );
-    if( FD_UNLIKELY( !slot_leader ) ) { ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_LEADER_UNKNOWN_IDX ]++; return; } /* Count this as bad slot too */
-
-    /* Our own block echoed back by a relay: we already have it, so skip
-       the verify and recovery.  Repair responses for our own slots are
-       kept, so a restarted leader can repair its block. */
-    if( FD_UNLIKELY( fd_disco_netmux_sig_proto( sig )!=DST_PROTO_REPAIR && fd_memeq( slot_leader, ctx->identity_key, sizeof(fd_pubkey_t) ) ) ) {
-      ctx->metrics->shred_processing_result[ FD_METRICS_ENUM_SHRED_PROCESS_RESULT_V_OWN_LEADER_ECHOED_IDX ]++;
-      return;
-    }
-
-    fd_fec_set_t const * out_fec_set[1];
-    fd_shred_t const   * out_shred[1];
-    fd_fec_resolver_spilled_t spilled_fec = { 0 };
-    int from_repair = 0;
-
-    uint nonce = UINT_MAX;
-    ulong shred_sz = fd_shred_sz( shred );
-    if( FD_UNLIKELY( (fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR) & (shred_buffer_sz>=shred_sz+sizeof(uint)) ) ) {
-      nonce = FD_LOAD(uint, shred_buffer + shred_sz );
-      long est_now_ns = fd_log_wallclock(); /* TODO: switch to fd_clock for performance */
-      int  slot_complete = fd_shred_is_data( fd_shred_type( shred->variant ) ) && (shred->data.flags & FD_SHRED_DATA_FLAG_SLOT_COMPLETE);
-      int  nonce_okay = fd_rnonce_ss_verify( ctx->repair_nonce_ss, nonce, shred->slot, shred->idx, slot_complete, est_now_ns );
-      ctx->metrics->bad_nonce += (ulong)(!nonce_okay);
-      from_repair = nonce_okay;
-    }
-
-    uint shred_source = fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR
-                      ? fd_uint_if( from_repair, FD_FEC_RESOLVER_SHRED_SRC_REPAIR, FD_FEC_RESOLVER_SHRED_SRC_BAD_REPAIR )
-                      : FD_FEC_RESOLVER_SHRED_SRC_TURBINE;
-
-    long add_shred_timing  = -fd_tickcount();
-    int rv = fd_fec_resolver_add_shred( ctx->resolver, shred, shred_buffer_sz, max_shred_idx, shred_source, slot_leader->uc, out_fec_set, out_shred, &ctx->out_merkle_roots[0], &spilled_fec );
-    add_shred_timing      +=  fd_tickcount();
-
-    fd_histf_sample( ctx->metrics->add_shred_timing, (ulong)add_shred_timing );
-    ctx->metrics->shred_processing_result[ rv + FD_FEC_RESOLVER_ADD_SHRED_RETVAL_OFF+FD_SHRED_ADD_SHRED_EXTRA_RETVAL_CNT ]++;
-
-    if( FD_UNLIKELY( ctx->shred_out_idx!=ULONG_MAX &&
-                     spilled_fec.slot!=0 ) ) {
-      /* We've spilled an in-progress FEC set in the fec_resolver. We
-         need to let repair know to clear out it's cached info for that
-         fec set and re-repair those shreds. */
-      fd_fec_evicted_t * evicted_msg = (fd_fec_evicted_t *)fd_type_pun( fd_chunk_to_laddr( ctx->shred_out_mem, ctx->shred_out_chunk ) );
-      evicted_msg->slot        = spilled_fec.slot;
-      evicted_msg->fec_set_idx = spilled_fec.fec_set_idx;
-      fd_memcpy( evicted_msg->merkle_root.uc, spilled_fec.merkle_root->hash, sizeof(fd_hash_t) );
-
-      fd_stem_publish( stem, ctx->shred_out_idx, SHRED_SIG_FEC_EVICTED, ctx->shred_out_chunk, sizeof(fd_fec_evicted_t), 0, ctx->tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
-      ctx->shred_out_chunk = fd_dcache_compact_next( ctx->shred_out_chunk, sizeof(fd_fec_evicted_t), ctx->shred_out_chunk0, ctx->shred_out_wmark );
-    }
-
-    /* Send repair future slots past max_live_slots so that unstaked
-       nodes can catch up. */
-
-    if( FD_UNLIKELY( rv==FD_FEC_RESOLVER_SHRED_IGNORED &&
-                     shred_source==FD_FEC_RESOLVER_SHRED_SRC_TURBINE &&
-                     shred->version==ctx->shredder->shred_version &&
-                     shred->slot>ctx->future_slot &&
-                     ctx->new_root<ULONG_MAX &&
-                     shred->slot>=ctx->new_root+ctx->slot_max ) ) {
-      fd_bmtree_node_t root[1];
-      int signed_ = fd_shred_merkle_root( shred, ctx->bmtree_mem, root ) &&
-                    FD_ED25519_SUCCESS==fd_ed25519_verify( root->hash, FD_SHRED_MERKLE_ROOT_SZ, shred->signature, slot_leader->uc, ctx->sha512 );
-      if( FD_LIKELY( signed_ ) ) {
-        ctx->future_slot = shred->slot;
-        fd_stem_publish( stem, ctx->shred_out_idx, fd_shred_sig_future( shred->slot ), 0UL, 0UL, 0UL, ctx->tsorig, fd_frag_meta_ts_comp( fd_tickcount() ) );
-      }
-    }
-
-    if( FD_LIKELY( ctx->shred_out_idx!=ULONG_MAX
-                   && ( ( rv==FD_FEC_RESOLVER_SHRED_OKAY )
-                      | ( rv==FD_FEC_RESOLVER_SHRED_COMPLETES )
-                      | ( rv==FD_FEC_RESOLVER_SHRED_DUPLICATE )
-                      | ( rv==FD_FEC_RESOLVER_SHRED_EQUIVOC   ) ) ) ) {
-
-      /* Construct the sig from fec_resolver result and shred source. */
-
-      ulong _sig = fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR
-                     ? ( from_repair /*nonce_okay*/ ? SHRED_SIG_SRC_REPAIR : SHRED_SIG_SRC_BAD_REPAIR )
-                     : ( SHRED_SIG_SRC_TURBINE );
-      _sig = ((ulong)rv << 32UL) | _sig;
-
-      /* Copy the full shred into the frag and publish. */
-
-      fd_shred_base_t * shred_msg = (fd_shred_base_t *)fd_chunk_to_laddr( ctx->shred_out_mem, ctx->shred_out_chunk );
-      memcpy(  shred_msg->shred_, shred, fd_shred_sz( shred ) );
-      memcpy( &shred_msg->merkle_root, ctx->out_merkle_roots[0].hash, sizeof(fd_hash_t) );
-      if( FD_UNLIKELY( fd_disco_netmux_sig_proto( sig )==DST_PROTO_REPAIR ) ) { shred_msg->rnonce = nonce; }
-
-      ulong tspub = fd_frag_meta_ts_comp( fd_tickcount() );
-      fd_stem_publish( stem, ctx->shred_out_idx, _sig, ctx->shred_out_chunk, sizeof(fd_shred_base_t), 0UL, ctx->tsorig, tspub );
-      ctx->shred_out_chunk = fd_dcache_compact_next( ctx->shred_out_chunk, sizeof(fd_shred_base_t), ctx->shred_out_chunk0, ctx->shred_out_wmark );
-    }
-
-    if( FD_LIKELY( fd_disco_netmux_sig_proto( sig ) != DST_PROTO_REPAIR &&
-                 ( (rv==FD_FEC_RESOLVER_SHRED_OKAY) | (rv==FD_FEC_RESOLVER_SHRED_COMPLETES) ) ) ) {
-      /* Relay this shred */
-      if( FD_UNLIKELY( ctx->rtx_fseq && shred->slot>ctx->rtx_slot ) ) {
-        ctx->rtx_slot = shred->slot;
-        fd_fseq_update( ctx->rtx_fseq, shred->slot );
-      }
-      ulong max_dest_cnt[1];
-      do {
-        /* If we've validated the shred and it COMPLETES but we can't
-          compute the destination for whatever reason, don't forward
-          the shred, but still send it to the blockstore. */
-        fd_shred_dest_t * sdest = fd_stake_ci_get_sdest_for_slot( ctx->stake_ci, shred->slot );
-        if( FD_UNLIKELY( !sdest ) ) break;
-        fd_shred_dest_idx_t * dests = fd_shred_dest_compute_children( sdest, &shred, 1UL, ctx->scratchpad_dests, 1UL, fanout, fanout, max_dest_cnt );
-        if( FD_UNLIKELY( !dests ) ) break;
-
-        for( ulong i=0UL; i<ctx->adtl_dests_retransmit_cnt; i++ ) send_shred( ctx, stem, *out_shred, ctx->adtl_dests_retransmit+i, ctx->tsorig );
-        for( ulong j=0UL; j<*max_dest_cnt; j++ ) send_shred( ctx, stem, *out_shred, fd_shred_dest_idx_to_dest( sdest, dests[ j ] ), ctx->tsorig );
-      } while( 0 );
-    }
-
-    if( FD_LIKELY( rv!=FD_FEC_RESOLVER_SHRED_COMPLETES ) ) return;
-
-    FD_TEST( ctx->fec_sets <= *out_fec_set );
-    complete_fec_set( ctx, stem, (ulong)(*out_fec_set - ctx->fec_sets), &ctx->out_merkle_roots[0], 0, ctx->tsorig );
+  /* Requeue shreds that were demoted while queued */
+  long now = fd_tickcount();
+  for( ulong i=0UL; i<QOS_REQUEUE_MAX; i++ ) {
+    if( FD_LIKELY( slot->cls>=FD_SHRED_QOS_FAIR || !fd_shred_qos_is_demoted( ctx->qos, qos_source( slot ), now ) ) ) break;
+    int cheap = slot->cls==FD_SHRED_QOS_CLASS_FAST && !slot->requested;
+    fd_shred_qos_requeue( ctx->qos, slot, cheap ? FD_SHRED_QOS_CLASS_CHEAP : FD_SHRED_QOS_CLASS_DEMOTED );
+    slot = fd_shred_qos_pop( ctx->qos );
   }
+
+  process_shred( ctx, stem, slot );
+  fd_shred_qos_release( ctx->qos, slot );
+  *opt_poll_in = 0; /* process_shred may use up the burst */
+  *charge_busy = 1;
+}
+
+static inline int
+prevent_park( fd_shred_ctx_t const * ctx ) {
+  return fd_shred_qos_first( ctx->qos )!=FD_SHRED_QOS_CLASS_NONE;
 }
 
 static void
@@ -1326,6 +1510,9 @@ privileged_init( fd_topo_t const *      topo,
                                             ctx->adtl_dests_leader );
 
   if( FD_UNLIKELY( !fd_rng_secure( &(ctx->resolver_seed), sizeof(ulong) ) ) ) {
+    FD_LOG_CRIT(( "fd_rng_secure failed" ));
+  }
+  if( FD_UNLIKELY( !fd_rng_secure( &(ctx->qos_seed), sizeof(ulong) ) ) ) {
     FD_LOG_CRIT(( "fd_rng_secure failed" ));
   }
   if( FD_UNLIKELY( !fd_rng_secure( &(ctx->shred_dest_seed), sizeof(ulong) ) ) ) {
@@ -1445,6 +1632,7 @@ unprivileged_init( fd_topo_t const *      topo,
   void * _stake_ci = FD_SCRATCH_ALLOC_APPEND( l, fd_stake_ci_align(),              fd_stake_ci_footprint()            );
   void * _resolver = FD_SCRATCH_ALLOC_APPEND( l, fd_fec_resolver_align(),          fec_resolver_footprint             );
   void * _shredder = FD_SCRATCH_ALLOC_APPEND( l, fd_shredder_align(),              fd_shredder_footprint()            );
+  void * _qos      = FD_SCRATCH_ALLOC_APPEND( l, fd_shred_qos_align(),             fd_shred_qos_footprint( QOS_SLOT_CNT ) );
 
   fd_fec_set_t * fec_sets  = (fd_fec_set_t *)fec_sets_shmem;
 
@@ -1482,6 +1670,16 @@ unprivileged_init( fd_topo_t const *      topo,
   ctx->new_root    = 0UL;
   ctx->slot_max    = tile->shred.slot_max;
   ctx->future_slot = 0UL;
+
+  double tick_per_ns = fd_tempo_tick_per_ns( NULL );
+  ctx->qos               = fd_shred_qos_new( _qos, QOS_SLOT_CNT, ctx->qos_seed, tick_per_ns );
+  ctx->qos_rx_cnt        = 0UL;
+  ctx->qos_poll_cnt      = 0UL;
+  ctx->qos_stale         = 0;
+  ctx->qos_refresh_ts    = 0L;
+  ctx->qos_refresh_ticks = (long)( 1e9*tick_per_ns );
+  ctx->staked            = 0;
+  ctx->stake_epoch       = 0UL;
 
   if( FD_LIKELY( !!expected_shred_version ) ) {
     fd_shredder_set_shred_version    ( ctx->shredder, expected_shred_version );
@@ -1654,6 +1852,8 @@ populate_allowed_fds( fd_topo_t const *      topo,
 #define STEM_CALLBACK_BEFORE_FRAG         before_frag
 #define STEM_CALLBACK_DURING_FRAG         during_frag
 #define STEM_CALLBACK_AFTER_FRAG          after_frag
+#define STEM_CALLBACK_AFTER_CREDIT        after_credit
+#define STEM_CALLBACK_PREVENT_PARK        prevent_park
 
 #include "../stem/fd_stem.c"
 

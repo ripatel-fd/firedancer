@@ -278,6 +278,37 @@
             }
         },
         "store_fec_sync_spilled":       { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC payloads the shred tile spilled to the store synchronously because the store RAM cache was full" },
-        "store_fec_sync_spilled_bytes": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC payload bytes the shred tile spilled to the store synchronously" }
+        "store_fec_sync_spilled_bytes": { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "FEC payload bytes the shred tile spilled to the store synchronously" },
+        "qos_rx": {
+            "type": "Tuple",
+            "description": "Shreds received that need cryptographic checks, by priority class",
+            "aliases": {
+                "all": ["fast", "leader", "staked", "cheap", "demoted", "other"]
+            },
+            "fields": {
+                "fast":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Requested, or skips signature verification, from a known source" },
+                "leader":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From the slot leader" },
+                "staked":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From a staked node" },
+                "cheap":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Skips signature verification, from any other source" },
+                "demoted": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From a demoted source" },
+                "other":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From an unstaked or unknown source" }
+            }
+        },
+        "qos_dropped": {
+            "type": "Tuple",
+            "description": "Shreds dropped because the queues were full, by priority class",
+            "aliases": {
+                "all": ["fast", "leader", "staked", "cheap", "demoted", "other"]
+            },
+            "fields": {
+                "fast":    { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Requested, or skips signature verification, from a known source" },
+                "leader":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From the slot leader" },
+                "staked":  { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From a staked node" },
+                "cheap":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "Skips signature verification, from any other source" },
+                "demoted": { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From a demoted source" },
+                "other":   { "type": "UInt64", "compression": "DoubleDelta, ZSTD", "description": "From an unstaked or unknown source" }
+            }
+        },
+        "qos_source_demoted":           { "type": "UInt64",                     "compression": "DoubleDelta, ZSTD", "description": "Times a source was demoted" }
     }
 }

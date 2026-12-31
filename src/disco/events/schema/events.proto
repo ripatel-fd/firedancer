@@ -3628,6 +3628,38 @@ message MetricsExecleRegimeDurationNanos {
   uint64 backpressure_sleeping = 10;
 }
 
+// Shreds dropped because the queues were full, by priority class
+message MetricsShredQosDropped {
+  // Requested, or skips signature verification, from a known source
+  uint64 fast = 1;
+  // From the slot leader
+  uint64 leader = 2;
+  // From a staked node
+  uint64 staked = 3;
+  // Skips signature verification, from any other source
+  uint64 cheap = 4;
+  // From a demoted source
+  uint64 demoted = 5;
+  // From an unstaked or unknown source
+  uint64 other = 6;
+}
+
+// Shreds received that need cryptographic checks, by priority class
+message MetricsShredQosRx {
+  // Requested, or skips signature verification, from a known source
+  uint64 fast = 1;
+  // From the slot leader
+  uint64 leader = 2;
+  // From a staked node
+  uint64 staked = 3;
+  // Skips signature verification, from any other source
+  uint64 cheap = 4;
+  // From a demoted source
+  uint64 demoted = 5;
+  // From an unstaked or unknown source
+  uint64 other = 6;
+}
+
 // Estimated time repair advanced FEC set completion: the delay from a repair-assisted completion until turbine had delivered as many shreds for that set as repair contributed. Counts arrivals rather than distinct indices, so turbine duplicates bias this low
 message MetricsShredRepairLeadDelayNanos {
   // [0, 100000) nanos
@@ -11644,6 +11676,12 @@ message MetricsShred {
   uint64 store_fec_sync_spilled = 45;
   // FEC payload bytes the shred tile spilled to the store synchronously
   uint64 store_fec_sync_spilled_bytes = 46;
+  // Shreds received that need cryptographic checks, by priority class
+  MetricsShredQosRx qos_rx = 47;
+  // Shreds dropped because the queues were full, by priority class
+  MetricsShredQosDropped qos_dropped = 48;
+  // Times a source was demoted
+  uint64 qos_source_demoted = 49;
 }
 
 // Metrics of one accdb tile instance, one row per sweep

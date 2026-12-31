@@ -1,5 +1,9 @@
 $(call add-objs,fd_shred_dest,fd_disco)
 $(call add-objs,fd_shredder,fd_disco)
+$(call add-hdrs,fd_shred_qos.h)
+$(call add-objs,fd_shred_qos,fd_disco)
+$(call make-unit-test,test_shred_qos,test_shred_qos,fd_disco fd_util)
+$(call run-unit-test,test_shred_qos)
 $(call add-objs,fd_stake_ci,fd_disco)
 ifdef FD_HAS_HOSTED
 $(call add-objs,fd_fec_resolver,fd_disco)

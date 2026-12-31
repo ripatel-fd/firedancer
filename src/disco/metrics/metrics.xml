@@ -911,6 +911,15 @@ deliberate exception with lint-allow="<rule id>")
     <int value="1" name="Completed" label="Shred accepted and resulted in a valid, complete FEC set" />
 </enum>
 
+<enum name="ShredQosClass">
+    <int value="0" name="Fast" label="Requested, or skips signature verification, from a known source" />
+    <int value="1" name="Leader" label="From the slot leader" />
+    <int value="2" name="Staked" label="From a staked node" />
+    <int value="3" name="Cheap" label="Skips signature verification, from any other source" />
+    <int value="4" name="Demoted" label="From a demoted source" />
+    <int value="5" name="Other" label="From an unstaked or unknown source" />
+</enum>
+
 <tile name="shred">
     <histogram name="DestPerUpdate" min="0" max="40200" deprecated="true">
         <summary>Shred destinations in each cluster contact info update (Frankendancer only; on Firedancer see the gossip tile peer count)</summary>
@@ -946,6 +955,9 @@ deliberate exception with lint-allow="<rule id>")
     <histogram name="RepairLeadDelayNanos" min="100000" max="10000000000" source="ticks">
         <summary>Estimated time repair advanced FEC set completion: the delay from a repair-assisted completion until turbine had delivered as many shreds for that set as repair contributed. Counts arrivals rather than distinct indices, so turbine duplicates bias this low</summary>
     </histogram>
+    <counter name="QosRx" enum="ShredQosClass" summary="Shreds received that need cryptographic checks, by priority class" />
+    <counter name="QosDropped" enum="ShredQosClass" summary="Shreds dropped because the queues were full, by priority class" />
+    <counter name="QosSourceDemoted" summary="Times a source was demoted" />
     <counter name="StoreFecSyncSpilled" summary="FEC payloads the shred tile spilled to the store synchronously because the store RAM cache was full" />
     <counter name="StoreFecSyncSpilledBytes" summary="FEC payload bytes the shred tile spilled to the store synchronously" />
 </tile>
