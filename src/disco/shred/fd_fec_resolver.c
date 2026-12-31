@@ -272,6 +272,9 @@ struct __attribute__((aligned(FD_FEC_RESOLVER_ALIGN))) fd_fec_resolver {
      add_shred with IGNORED.  slot_old can only increase. */
   ulong slot_old;
 
+  /* invalid_cnt: shreds with a bad Merkle proof or signature */
+  ulong invalid_cnt;
+
   /* seed: done_map uses seed to compute a hash of the FEC set */
   ulong seed;
 
@@ -404,6 +407,7 @@ fd_fec_resolver_new( void                    * shmem,
   resolver->bypass_verify          = 0;
   resolver->free_list_cnt          = depth+partial_depth;
   resolver->slot_old               = 0UL;
+  resolver->invalid_cnt            = 0UL;
   resolver->seed                   = seed3;
   return shmem;
 }
@@ -509,6 +513,34 @@ ensure_done_pool_free( done_ele_t  * done_pool,
   }
 }
 
+
+ulong
+fd_fec_resolver_invalid_cnt( fd_fec_resolver_t const * resolver ) {
+  return resolver->invalid_cnt;
+}
+
+int
+fd_fec_resolver_query_cost( fd_fec_resolver_t const * resolver,
+                            fd_shred_t const *        shred ) {
+  if( FD_UNLIKELY( shred->slot<resolver->slot_old ) ) return FD_FEC_RESOLVER_COST_NONE;
+  if( FD_UNLIKELY( resolver->slot_max && shred->slot>=resolver->slot_old+resolver->slot_max ) ) return FD_FEC_RESOLVER_COST_NONE;
+  if( FD_UNLIKELY( shred->version!=resolver->expected_shred_version ) ) return FD_FEC_RESOLVER_COST_NONE;
+  /* fd_fec_samp_matches needs a full Merkle proof */
+  if( FD_UNLIKELY( fd_shred_merkle_cnt( shred->variant )!=FD_SHRED_MERKLE_LAYER_CNT-1UL ) ) return FD_FEC_RESOLVER_COST_NONE;
+  if( FD_UNLIKELY( shred->idx-shred->fec_set_idx>=FD_FEC_SHRED_CNT  ) ) return FD_FEC_RESOLVER_COST_NONE;
+  if( FD_UNLIKELY( shred->fec_set_idx%FD_FEC_SHRED_CNT              ) ) return FD_FEC_RESOLVER_COST_NONE;
+
+  slot_fec_pair_t const slot_fec_pair[1] = {{ .slot = shred->slot, .fec_idx = shred->fec_set_idx }};
+
+  done_ele_t const * done = done_map_ele_query_const( resolver->done_map, slot_fec_pair, NULL, resolver->done_pool );
+  if( FD_LIKELY( done ) ) {
+    return fd_fec_samp_matches( done->fec_sample, resolver->seed, shred ) ? FD_FEC_RESOLVER_COST_NONE : FD_FEC_RESOLVER_COST_VERIFY;
+  }
+
+  set_ctx_t const * ctx = ctx_treap_ele_query_const( resolver->ctx_treap, slot_fec_pair, resolver->ctx_pool );
+  if( FD_LIKELY( ctx && fd_memeq( ctx->sig, shred->signature, 64UL ) ) ) return FD_FEC_RESOLVER_COST_MERKLE;
+  return FD_FEC_RESOLVER_COST_VERIFY;
+}
 
 int
 fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
@@ -688,34 +720,6 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
 
   if( FD_UNLIKELY( !ctx ) ) { /* This is the first shred in the FEC set */
 
-    if( FD_UNLIKELY( resolver->free_list_cnt<=partial_depth ) ) {
-      /* Packet loss is really high and we have a lot of in-progress FEC
-         sets that we haven't been able to finish.  Evict the context
-         with the highest (slot, FEC idx).  This is the one that is the
-         farthest away from what we're currently replaying, which means
-         we have the longest time to request it via repair if we
-         actually need it.  This also handles the case where a leader
-         sends some shreds from their slots that are far in the future
-         in this epoch. */
-      set_ctx_t * victim_ctx = ctx_treap_rev_iter_ele( ctx_treap_rev_iter_init( ctx_treap, ctx_pool ), ctx_pool );
-
-      if( FD_LIKELY( out_spilled ) ) {
-        out_spilled->slot         = victim_ctx->slot;
-        out_spilled->fec_set_idx  = victim_ctx->fec_set_idx;
-        *out_spilled->merkle_root = victim_ctx->root;
-      }
-
-      /* Remove from treap and map, then add to free_list */
-      ctx_treap_ele_remove   ( ctx_treap, victim_ctx, ctx_pool );
-      ctx_map_ele_remove_fast( ctx_map,   victim_ctx, ctx_pool );
-
-      ctx_list_ele_push_tail ( free_list, victim_ctx, ctx_pool );
-      resolver->free_list_cnt++;
-
-      FD_MCNT_INC( SHRED, FEC_INCOMPLETE_EVICTED, 1UL );
-    }
-    /* Now we know |free_list|>partial_depth */
-
     ctx = ctx_list_ele_pop_head( free_list, ctx_pool );
     resolver->free_list_cnt--;
 
@@ -734,6 +738,7 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
     if( FD_UNLIKELY( !rv ) ) {
       ctx_list_ele_push_head( free_list, ctx, ctx_pool );
       resolver->free_list_cnt++;
+      resolver->invalid_cnt++;
       FD_MCNT_INC( SHRED, INITIAL_REJECTED, 1UL );
       return FD_FEC_RESOLVER_SHRED_REJECTED;
     }
@@ -742,6 +747,7 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
       if( FD_UNLIKELY( FD_ED25519_SUCCESS != fd_ed25519_verifier_verify( resolver->verifier, _root->hash, 32UL, shred->signature, leader_pubkey ) ) ) {
         ctx_list_ele_push_head( free_list, ctx, ctx_pool );
         resolver->free_list_cnt++;
+        resolver->invalid_cnt++;
         FD_MCNT_INC( SHRED, INITIAL_REJECTED, 1UL );
         return FD_FEC_RESOLVER_SHRED_REJECTED;
       }
@@ -782,6 +788,33 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
 
       return FD_FEC_RESOLVER_SHRED_EQUIVOC;
     }
+    if( FD_UNLIKELY( resolver->free_list_cnt<partial_depth ) ) {
+      /* Packet loss is really high and we have a lot of in-progress FEC
+         sets that we haven't been able to finish.  Evict the context
+         with the highest (slot, FEC idx).  This is the one that is the
+         farthest away from what we're currently replaying, which means
+         we have the longest time to request it via repair if we
+         actually need it.  This also handles the case where a leader
+         sends some shreds from their slots that are far in the future
+         in this epoch. */
+      set_ctx_t * victim_ctx = ctx_treap_rev_iter_ele( ctx_treap_rev_iter_init( ctx_treap, ctx_pool ), ctx_pool );
+
+      if( FD_LIKELY( out_spilled ) ) {
+        out_spilled->slot         = victim_ctx->slot;
+        out_spilled->fec_set_idx  = victim_ctx->fec_set_idx;
+        *out_spilled->merkle_root = victim_ctx->root;
+      }
+
+      /* Remove from treap and map, then add to free_list */
+      ctx_treap_ele_remove   ( ctx_treap, victim_ctx, ctx_pool );
+      ctx_map_ele_remove_fast( ctx_map,   victim_ctx, ctx_pool );
+
+      ctx_list_ele_push_tail ( free_list, victim_ctx, ctx_pool );
+      resolver->free_list_cnt++;
+
+      FD_MCNT_INC( SHRED, FEC_INCOMPLETE_EVICTED, 1UL );
+    }
+
     /* Do we already have something in the treap for the same (slot, FEC
        idx) of this shred?  If so, mark this one and the old one as
        equivocating.  If we have multiple, marking the old one will be a
@@ -852,6 +885,12 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
       }
     }
 
+    if( FD_UNLIKELY( matching_sig & !matching_root ) ) {
+      /* The signature is for a different root */
+      resolver->invalid_cnt++;
+      return FD_FEC_RESOLVER_SHRED_REJECTED;
+    }
+
     if( FD_UNLIKELY( !(matching_root & matching_sig ) ) ) {
       /* There are a few things that could be going on here.
          1. A malicious validator could be producing an alternative
@@ -864,6 +903,7 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
          Note: if bypass_verify is true, this branch can't be taken. */
       if( FD_UNLIKELY( FD_ED25519_SUCCESS != fd_ed25519_verifier_verify( resolver->verifier, _root->hash, 32UL, shred->signature, leader_pubkey ) ) ) {
         /* Case 3 or 4, reject it */
+        resolver->invalid_cnt++;
         return FD_FEC_RESOLVER_SHRED_REJECTED;
       }
     }

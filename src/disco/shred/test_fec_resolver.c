@@ -275,6 +275,12 @@ test_rolloff( void ) {
 
   /* At this point we have set0, set1 as the two in progress sets */
 
+  /* Invalid shreds don't evict */
+  set2->data_shreds[ 0 ].s->signature[ 0 ] ^= 1;
+  ADD_SHRED( resolver, set2->data_shreds[ 0 ], REJECTED );
+  FD_TEST( fd_fec_resolver_invalid_cnt( resolver )==1UL );
+  set2->data_shreds[ 0 ].s->signature[ 0 ] ^= 1;
+
   for( ulong j=0UL; j<FD_FEC_SHRED_CNT-1UL; j++ ) {
     if( j == 0 ) { ADD_SHRED_SPILLS( resolver, set2->data_shreds[ j ], OKAY, 0UL, 32UL, 31UL ); }
     else         { ADD_SHRED( resolver, set2->data_shreds[ j ], OKAY ); }

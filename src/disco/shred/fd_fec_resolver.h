@@ -313,6 +313,23 @@ fd_fec_resolver_add_shred( fd_fec_resolver_t         * resolver,
                            fd_bmtree_node_t          * out_merkle_root,
                            fd_fec_resolver_spilled_t * out_spilled_fec_set );
 
+/* fd_fec_resolver_query_cost estimates how expensive add_shred is for a
+   Turbine shred that passed fd_shred_parse */
+
+#define FD_FEC_RESOLVER_COST_NONE   (0) /* no crypto */
+#define FD_FEC_RESOLVER_COST_MERKLE (1) /* skips sigverify */
+#define FD_FEC_RESOLVER_COST_VERIFY (2)
+
+int
+fd_fec_resolver_query_cost( fd_fec_resolver_t const * resolver,
+                            fd_shred_t const *        shred );
+
+/* fd_fec_resolver_invalid_cnt returns the number of shreds rejected for a
+   bad Merkle proof or signature.  Excludes corrupt FEC sets. */
+
+ulong
+fd_fec_resolver_invalid_cnt( fd_fec_resolver_t const * resolver );
+
 /* fd_fec_resolver_completion_lag_hist returns a pointer to the
    resolver's histogram estimating how much earlier repair made a FEC
    set complete. */
