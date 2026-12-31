@@ -138,7 +138,10 @@ txn_send( fd_slow_cli_t *            cli,
     uchar pkt[ FD_SLOW_UDP_PAYLOAD_MAX ];
     ulong pkt_sz = fd_slow_cli_tx_stream( cli, frame, frame_sz, frag_sz,
                                           pkt, sizeof(pkt), fd_log_wallclock() );
-    if( FD_UNLIKELY( !pkt_sz ) ) FD_LOG_ERR(( "failed to send transaction (%lu bytes)", txn->buf_sz ));
+    if( FD_UNLIKELY( !pkt_sz ) ) {
+      if( cli->close_pending ) return;
+      FD_LOG_ERR(( "failed to send transaction (%lu bytes)", txn->buf_sz ));
+    }
     txn_send_pkt( sock_fd, pkt, pkt_sz );
 
     off += frag_sz;
